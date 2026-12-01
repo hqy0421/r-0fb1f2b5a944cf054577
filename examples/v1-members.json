@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "saved_at": "2026-11-30T11:59:45Z",
+  "revision": 17,
+  "members": [
+    {"interface":"lab0","group":"239.35.0.1","expires_unix_ms":1796039990000,"last_sequence":41},
+    {"interface":"lab0","group":"239.35.0.2","receiver":"legacy-lab0-b","expires_unix_ms":1796040100000,"last_sequence":43},
+    {"interface":"lab1","group":"ff3e::35","expires_unix_ms":1796043600000,"last_sequence":7}
+  ]
+}

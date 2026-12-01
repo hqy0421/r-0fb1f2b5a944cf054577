@@ -1,0 +1,14 @@
+{
+  "interface": "lab0",
+  "group": "239.35.0.1",
+  "sources": ["192.0.2.10", "192.0.2.11"],
+  "receivers": [
+    {"id": "alpha", "mode": "include", "sources": ["192.0.2.10"]},
+    {"id": "beta", "mode": "exclude", "sources": ["192.0.2.11"]},
+    {"id": "gamma", "mode": "exclude", "sources": []}
+  ],
+  "expected": {
+    "192.0.2.10": ["alpha", "beta", "gamma"],
+    "192.0.2.11": ["gamma"]
+  }
+}
