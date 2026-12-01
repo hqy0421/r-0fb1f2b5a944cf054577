@@ -93,6 +93,8 @@ func (e *Engine) Rules() []Rule {
 }
 
 func (e *Engine) Verdict(member listeners.Member, source netip.Addr) Verdict {
+	source = source.Unmap()
+	leaseExpiry, leased := member.SourceLeases[source]
 	e.mu.RLock()
 	rule, exists := e.rules[member.Key]
 	e.mu.RUnlock()
@@ -100,12 +102,14 @@ func (e *Engine) Verdict(member listeners.Member, source netip.Addr) Verdict {
 		return Verdict{
 			Eligible: true, Reason: "any-source-member", RuleMode: ModeExclude,
 			MemberGeneration: member.Generation, QueryGeneration: member.QueryGeneration,
+			SourceLeased: leased, SourceExpiry: leaseExpiry,
 		}
 	}
-	matched := contains(rule.Sources, source.Unmap())
+	matched := contains(rule.Sources, source)
 	verdict := Verdict{
 		RuleMode: rule.Mode, MatchedSource: matched, MemberGeneration: rule.MemberGeneration,
 		QueryGeneration: rule.QueryGeneration, Sequence: rule.Sequence,
+		SourceLeased: leased, SourceExpiry: leaseExpiry,
 	}
 	if rule.Mode == ModeInclude {
 		verdict.Eligible = matched
@@ -125,14 +129,43 @@ func (e *Engine) Verdict(member listeners.Member, source netip.Addr) Verdict {
 	return verdict
 }
 
+// evaluate is the single authority shared by BuildPlan and Explain, so a
+// source set rendered into a published plan and the same set explained to an
+// operator can never diverge. It layers member liveness and the per-source
+// lease on top of the static include/exclude rule.
+func (e *Engine) evaluate(member listeners.Member, source netip.Addr, now time.Time) Verdict {
+	verdict := e.Verdict(member, source)
+	if !member.Active(now) {
+		verdict.Eligible = false
+		verdict.Reason = "member-expired"
+		return verdict
+	}
+	// Per-source leases are an SSM (include-mode) construct. Only an include
+	// rule that holds an explicit lease for this source is gated by it; an
+	// exclude/any-source member keeps using the member-wide lease alone so a
+	// stale entry left by a prior include mode cannot block an admitted source.
+	if verdict.RuleMode != ModeInclude {
+		return verdict
+	}
+	if expiry, leased := member.SourceLeases[source.Unmap()]; leased {
+		verdict.SourceLeased = true
+		verdict.SourceExpiry = expiry
+		if !expiry.IsZero() && !now.Before(expiry) {
+			verdict.Eligible = false
+			verdict.Reason = "source-lease-expired"
+		}
+	}
+	return verdict
+}
+
 func (e *Engine) BuildPlan(interfaceName string, group, source netip.Addr, members []listeners.Member, now time.Time) Plan {
 	key := PlanKey{Interface: interfaceName, Group: group.Unmap(), Source: source.Unmap()}
 	recipients := make([]Recipient, 0)
 	for _, member := range members {
-		if member.Key.Interface != interfaceName || member.Key.Group != key.Group || !member.Active(now) {
+		if member.Key.Interface != interfaceName || member.Key.Group != key.Group {
 			continue
 		}
-		verdict := e.Verdict(member, source)
+		verdict := e.evaluate(member, key.Source, now)
 		if verdict.Eligible {
 			recipients = append(recipients, Recipient{Key: member.Key, Verdict: verdict})
 		}
@@ -152,11 +185,7 @@ func (e *Engine) Explain(interfaceName string, group, source netip.Addr, members
 		if member.Key.Interface != interfaceName || member.Key.Group != group.Unmap() {
 			continue
 		}
-		verdict := e.Verdict(member, source)
-		if !member.Active(now) {
-			verdict.Eligible = false
-			verdict.Reason = "member-expired"
-		}
+		verdict := e.evaluate(member, source.Unmap(), now)
 		result = append(result, Recipient{Key: member.Key, Verdict: verdict})
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Key.Receiver < result[j].Key.Receiver })

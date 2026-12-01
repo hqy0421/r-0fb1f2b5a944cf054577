@@ -30,6 +30,8 @@ type Verdict struct {
 	Reason           string
 	RuleMode         Mode
 	MatchedSource    bool
+	SourceLeased     bool
+	SourceExpiry     time.Time
 	MemberGeneration uint64
 	QueryGeneration  uint64
 	Sequence         uint64

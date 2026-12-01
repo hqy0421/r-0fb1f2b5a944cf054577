@@ -31,18 +31,30 @@ func (s SnapshotStore) Save(table *Table, now time.Time) error {
 		return errors.New("snapshot path is required")
 	}
 	view := table.View(0)
-	snapshot := Snapshot{Format: 2, SavedAt: now.UTC(), Revision: view.Revision}
+	snapshot := Snapshot{Format: 3, SavedAt: now.UTC(), Revision: view.Revision}
 	for _, member := range view.Members {
 		remaining := int64(0)
 		if !member.ExpiresAt.IsZero() && member.ExpiresAt.After(now) {
 			remaining = member.ExpiresAt.Sub(now).Milliseconds()
 		}
-		snapshot.Members = append(snapshot.Members, PersistedMember{
+		persisted := PersistedMember{
 			Interface: member.Key.Interface, Group: member.Key.Group.String(), Receiver: member.Key.Receiver,
 			Generation: member.Generation, QueryGeneration: member.QueryGeneration,
 			RemainingMS: remaining, ExpiresUnixMS: member.ExpiresAt.UnixMilli(),
 			LastSequence: member.LastSequence, Reason: member.Reason,
-		})
+		}
+		for _, item := range SortedSourceLeases(member.SourceLeases) {
+			leased := PersistedSourceLease{Source: item.Source.String()}
+			if item.Expiry.IsZero() {
+				leased.RemainingMS = 0
+			} else if item.Expiry.After(now) {
+				leased.RemainingMS = item.Expiry.Sub(now).Milliseconds()
+			} else {
+				leased.Expired = true
+			}
+			persisted.SourceLeases = append(persisted.SourceLeases, leased)
+		}
+		snapshot.Members = append(snapshot.Members, persisted)
 	}
 	encoded, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
@@ -101,7 +113,7 @@ func (s SnapshotStore) Load(now time.Time, maxLegacyLease time.Duration) ([]Memb
 	if err := ensureEOF(decoder); err != nil {
 		return nil, 0, nil, err
 	}
-	if snapshot.Format != 1 && snapshot.Format != 2 {
+	if snapshot.Format != 1 && snapshot.Format != 2 && snapshot.Format != 3 {
 		return nil, 0, nil, fmt.Errorf("unsupported snapshot format %d", snapshot.Format)
 	}
 	warnings := make([]string, 0)
@@ -152,6 +164,30 @@ func (s SnapshotStore) Load(now time.Time, maxLegacyLease time.Duration) ([]Memb
 		if remaining > 0 {
 			member.ExpiresAt = now.Add(remaining)
 		}
+		if snapshot.Format == 3 && len(persisted.SourceLeases) > 0 {
+			member.SourceLeases = make(map[netip.Addr]time.Time, len(persisted.SourceLeases))
+			for _, leased := range persisted.SourceLeases {
+				source, err := netip.ParseAddr(leased.Source)
+				if err != nil || !source.IsValid() || source.IsMulticast() || source.IsUnspecified() {
+					return nil, 0, nil, fmt.Errorf("member %d has invalid leased source", index)
+				}
+				sourceRemaining := time.Duration(leased.RemainingMS) * time.Millisecond
+				if sourceRemaining < 0 {
+					sourceRemaining = 0
+				}
+				switch {
+				case leased.Expired:
+					// Restore a lapsed lease as already-in-the-past so it stays
+					// inactive and does not fall back to the member lease.
+					member.SourceLeases[source.Unmap()] = now.Add(-time.Millisecond)
+				case sourceRemaining > 0:
+					member.SourceLeases[source.Unmap()] = now.Add(sourceRemaining)
+				}
+			}
+			if len(member.SourceLeases) == 0 {
+				member.SourceLeases = nil
+			}
+		}
 		members = append(members, member)
 	}
 	SortMembers(members)
@@ -193,13 +229,25 @@ func ensureEOF(decoder *json.Decoder) error {
 func SnapshotJSON(view View, now time.Time) ([]byte, error) {
 	members := append([]Member(nil), view.Members...)
 	SortMembers(members)
-	snapshot := Snapshot{Format: 2, SavedAt: now.UTC(), Revision: view.Revision}
+	snapshot := Snapshot{Format: 3, SavedAt: now.UTC(), Revision: view.Revision}
 	for _, member := range members {
-		snapshot.Members = append(snapshot.Members, PersistedMember{
+		persisted := PersistedMember{
 			Interface: member.Key.Interface, Group: member.Key.Group.String(), Receiver: member.Key.Receiver,
 			Generation: member.Generation, QueryGeneration: member.QueryGeneration,
 			RemainingMS: max64(0, member.ExpiresAt.Sub(now).Milliseconds()), LastSequence: member.LastSequence, Reason: member.Reason,
-		})
+		}
+		for _, item := range SortedSourceLeases(member.SourceLeases) {
+			leased := PersistedSourceLease{Source: item.Source.String()}
+			if item.Expiry.IsZero() {
+				leased.RemainingMS = 0
+			} else if item.Expiry.After(now) {
+				leased.RemainingMS = max64(0, item.Expiry.Sub(now).Milliseconds())
+			} else {
+				leased.Expired = true
+			}
+			persisted.SourceLeases = append(persisted.SourceLeases, leased)
+		}
+		snapshot.Members = append(snapshot.Members, persisted)
 	}
 	sort.Slice(snapshot.Members, func(i, j int) bool {
 		left, right := snapshot.Members[i], snapshot.Members[j]

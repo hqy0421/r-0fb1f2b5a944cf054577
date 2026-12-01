@@ -129,6 +129,7 @@ func (s *Service) ApplyControl(message control.Message) (control.Receipt, error)
 			if _, err := s.Filters.Set(member, *rule); err != nil {
 				return control.Receipt{}, err
 			}
+			member = s.applySourceLeases(key, member, *rule, record, message.Header, lease, now)
 		}
 		if changed {
 			receipt.Applied++
@@ -170,6 +171,67 @@ func (s *Service) Send(datagram forward.Datagram) (forward.Result, monitor.Repor
 	report := s.Monitor.Reconcile(plan, datagram.ID, result.Receipts, s.Listeners.Active(datagram.Interface, s.clock.Now()))
 	s.Ledger.Add(report)
 	return result, report, nil
+}
+
+// leasedSourcesForRecord determines which sources actually gain an
+// independent lease for a record. Only sources that remain part of the
+// committed filter set get a per-source lease; an ALLOW whose source is later
+// removed by a BLOCK in the same transaction never receives one. EXCLUDE rules
+// express a blocked set rather than a subscribed set, so they keep using the
+// member-wide lease and are returned empty here.
+func leasedSourcesForRecord(rule filters.Rule, record control.Record) []netip.Addr {
+	if rule.Mode != filters.ModeInclude {
+		return nil
+	}
+	switch record.Type {
+	case control.RecordInclude, control.RecordAllowSources:
+		allowed := make(map[netip.Addr]struct{}, len(record.Sources))
+		for _, source := range record.Sources {
+			allowed[source.Unmap()] = struct{}{}
+		}
+		out := make([]netip.Addr, 0, len(rule.Sources))
+		for _, source := range rule.Sources {
+			if _, refreshed := allowed[source]; refreshed {
+				out = append(out, source)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// applySourceLeases renews one independent lease per source named by the
+// record that is still in the include set. A refresh of source A renews only
+// A's lease and timer; B keeps its own expiry. Each renewed source gets its
+// own source-expiry timer carrying the current query generation so a same
+// instant expiry and ALLOW are resolved by the higher generation.
+func (s *Service) applySourceLeases(key listeners.Key, member listeners.Member, rule filters.Rule, record control.Record, header control.Header, lease time.Duration, now time.Time) listeners.Member {
+	sources := leasedSourcesForRecord(rule, record)
+	if len(sources) == 0 {
+		return member
+	}
+	expiry := now.Add(lease)
+	// RefreshSourceLease handles one source at a time so each source's change
+	// record and timer stay independently attributable. A retransmission
+	// reports changed=false with an unchanged expiry, in which case the
+	// existing timer still represents this lease and must not be duplicated.
+	for _, source := range sources {
+		updated, changed, refreshErr := s.Listeners.RefreshSourceLease(key, source, member.Generation, header.Generation, header.Sequence, expiry, now)
+		if refreshErr != nil {
+			continue
+		}
+		member = updated
+		if !changed {
+			continue
+		}
+		if _, scheduleErr := s.Queries.ScheduleSourceExpiry(member, source, expiry); scheduleErr != nil {
+			// The lease is already durable in the table; a scheduling failure
+			// (e.g. outstanding limit) must not roll back the committed state.
+			continue
+		}
+	}
+	return member
 }
 
 func (s *Service) RebuildPlans(sources []netip.Addr) ([]filters.Plan, error) {

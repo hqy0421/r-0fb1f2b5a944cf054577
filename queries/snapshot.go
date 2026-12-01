@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"groupferry/listeners"
 )
 
 type persistedQuery struct {
@@ -16,6 +18,7 @@ type persistedQuery struct {
 	Interface    string `json:"interface"`
 	Group        string `json:"group,omitempty"`
 	Receiver     string `json:"receiver,omitempty"`
+	Source       string `json:"source,omitempty"`
 	Generation   uint64 `json:"generation"`
 	Attempt      int    `json:"attempt,omitempty"`
 	DueInMS      int64  `json:"due_in_ms"`
@@ -50,7 +53,7 @@ func (s *Scheduler) Save(path string) error {
 		if query.Group.IsValid() {
 			group = query.Group.String()
 		}
-		snapshot.Queries = append(snapshot.Queries, persistedQuery{ID: query.ID, Kind: query.Kind, Interface: query.Interface, Group: group, Receiver: query.Receiver, Generation: query.Generation, Attempt: query.Attempt, DueInMS: maxMillis(query.DueAt.Sub(now)), DeadlineInMS: maxMillis(query.Deadline.Sub(now)), Cause: query.Cause, MemberFence: query.MemberFence})
+		snapshot.Queries = append(snapshot.Queries, persistedQuery{ID: query.ID, Kind: query.Kind, Interface: query.Interface, Group: group, Receiver: query.Receiver, Source: query.Source.String(), Generation: query.Generation, Attempt: query.Attempt, DueInMS: maxMillis(query.DueAt.Sub(now)), DeadlineInMS: maxMillis(query.Deadline.Sub(now)), Cause: query.Cause, MemberFence: query.MemberFence})
 	}
 	s.mu.Unlock()
 	encoded, err := json.MarshalIndent(snapshot, "", "  ")
@@ -96,6 +99,7 @@ func (s *Scheduler) Load(path string) ([]string, error) {
 	now := s.clock.Now()
 	nextQueue := make(queue, 0, len(snapshot.Queries))
 	nextByID := make(map[uint64]*item, len(snapshot.Queries))
+	nextBySourceExpiry := make(map[string]uint64)
 	warnings := make([]string, 0)
 	for index, persisted := range snapshot.Queries {
 		var group netip.Addr
@@ -105,21 +109,33 @@ func (s *Scheduler) Load(path string) ([]string, error) {
 				return nil, fmt.Errorf("query %d invalid group", index)
 			}
 		}
+		var source netip.Addr
+		if persisted.Source != "" {
+			source, err = netip.ParseAddr(persisted.Source)
+			if err != nil || !source.IsValid() || source.IsMulticast() || source.IsUnspecified() {
+				return nil, fmt.Errorf("query %d invalid source", index)
+			}
+			source = source.Unmap()
+		}
 		due := now.Add(time.Duration(persisted.DueInMS) * time.Millisecond)
 		deadline := now.Add(time.Duration(persisted.DeadlineInMS) * time.Millisecond)
 		if persisted.DeadlineInMS == 0 && persisted.Kind == KindLastMember {
 			warnings = append(warnings, fmt.Sprintf("dropped expired last-member query %d", persisted.ID))
 			continue
 		}
-		query := Query{ID: persisted.ID, Kind: persisted.Kind, Interface: persisted.Interface, Group: group.Unmap(), Receiver: persisted.Receiver, Generation: persisted.Generation, Attempt: persisted.Attempt, DueAt: due, Deadline: deadline, Cause: persisted.Cause, MemberFence: persisted.MemberFence}
+		query := Query{ID: persisted.ID, Kind: persisted.Kind, Interface: persisted.Interface, Group: group.Unmap(), Receiver: persisted.Receiver, Source: source, Generation: persisted.Generation, Attempt: persisted.Attempt, DueAt: due, Deadline: deadline, Cause: persisted.Cause, MemberFence: persisted.MemberFence}
 		entry := &item{query: query, index: len(nextQueue)}
 		nextQueue = append(nextQueue, entry)
 		nextByID[query.ID] = entry
+		if query.Kind == kindSourceExpiry {
+			nextBySourceExpiry[sourceExpiryScope(listeners.Key{Interface: query.Interface, Group: query.Group, Receiver: query.Receiver}, query.Source)] = query.ID
+		}
 	}
 	s.mu.Lock()
 	s.queue = nextQueue
 	heapInit(&s.queue)
 	s.byID = nextByID
+	s.bySourceExpiry = nextBySourceExpiry
 	s.byScope = make(map[string]uint64)
 	s.generations = make(map[string]uint64, len(snapshot.Generations))
 	for key, value := range snapshot.Generations {
